@@ -217,3 +217,43 @@ function pool_rows(): array {
     }
     return $out;
 }
+
+/** لماذا يظهر هذا العدد؟ يوزّع المطابقين لحصر السكن والمؤهل والجنس على أسباب ظهورهم أو غيابهم. */
+function pool_explain(): array {
+    $w = ["status<>'draft'"]; $p = [];
+    foreach (['pool_places' => 'place', 'pool_quals' => 'qual'] as $k => $col) { $l = setting_list($k); if ($l) { $w[] = $col . ' IN (' . implode(',', array_fill(0, count($l), '?')) . ')'; array_push($p, ...$l); } }
+    if (in_array(setting('pool_gender'), ['ذكر', 'أنثى'], true)) { $w[] = 'gender=?'; $p[] = setting('pool_gender'); }
+    $done = []; foreach (rows('SELECT applicant_id, COUNT(*) AS c FROM assess_results WHERE adopted=1 GROUP BY applicant_id') as $r) $done[(int) $r['applicant_id']] = (int) $r['c'];
+    $o = ['المطابقون لحصر السكن والمؤهل والجنس' => 0, 'يظهرون للجمعيات الآن' => 0, 'لم يتمّوا المقاييس الثلاثة' => 0, 'بانتظار الفرز، وخيار «قبل الفرز» مطفأ' => 0, 'بانتظار الفرز، وإجاباتهم لا تطابق شروط الأهلية الحالية' => 0, 'مطلوب منهم استكمال' => 0, 'غير مستوفين بقرار الفرز' => 0, 'في مرحلة القبول المبدئي أو المقابلة أو القبول' => 0, 'منسحبون' => 0];
+    $pre = setting('pool_pre') === '1'; $tests = setting('pool_tests') === '1'; $why = [];
+    foreach (rows('SELECT * FROM applicants WHERE ' . implode(' AND ', $w), $p) as $a) {
+        $o['المطابقون لحصر السكن والمؤهل والجنس']++; $st = $a['status'];
+        if ($tests && ($done[(int) $a['id']] ?? 0) < count(TOOLS)) { $o['لم يتمّوا المقاييس الثلاثة']++; continue; }
+        if ($st === 'pending') {
+            if (!$pre) { $o['بانتظار الفرز، وخيار «قبل الفرز» مطفأ']++; continue; }
+            $iss = eligibility_issues($a); if ($iss) { $o['بانتظار الفرز، وإجاباتهم لا تطابق شروط الأهلية الحالية']++; foreach ($iss as $i) $why[$i] = ($why[$i] ?? 0) + 1; continue; }
+            $o['يظهرون للجمعيات الآن']++;
+        } elseif (in_array($st, ['eligible', 'assessed', 'nominated'], true)) $o['يظهرون للجمعيات الآن']++;
+        elseif ($st === 'incomplete') $o['مطلوب منهم استكمال']++;
+        elseif ($st === 'ineligible') $o['غير مستوفين بقرار الفرز']++;
+        elseif ($st === 'withdrawn') $o['منسحبون']++;
+        else $o['في مرحلة القبول المبدئي أو المقابلة أو القبول']++;
+    }
+    arsort($why);
+    return [$o, $why];
+}
+
+/**
+ * مهام تُنفَّذ مرة واحدة بعد الترقية، بطلب مدير المنصة.
+ * 1.4.1: متقدمو عيون الجواء الذين أتمّوا المقاييس الثلاثة وحالتهم «بانتظار الفرز» يُسجَّلون «مستوفٍ» دفعة واحدة.
+ * تُسجَّل دفعةَ فرز عادية: يُبلَّغ بها المتقدمون، وتظهر في سجل التدقيق، ويُتاح التراجع عنها في مهلته.
+ */
+function upgrade_tasks(): void {
+    if (setting('task_uyun_eligible') !== '') return;
+    set_setting('task_uyun_eligible', 'started ' . now());
+    $admin = row("SELECT * FROM users WHERE urole='admin' AND active=1 ORDER BY id"); if (!$admin) return;
+    $ids = array_column(rows("SELECT a.id FROM applicants a WHERE a.status='pending' AND a.place='عيون الجواء' AND (SELECT COUNT(*) FROM assess_results r WHERE r.applicant_id=a.id AND r.adopted=1)>=" . count(TOOLS)), 'id');
+    if (!$ids) { set_setting('task_uyun_eligible', 'done 0 ' . now()); return; }
+    [$batch, $done] = screen_bulk($ids, 'eligible', '', $admin);
+    set_setting('task_uyun_eligible', 'done ' . $done . ' batch ' . $batch . ' ' . now());
+}
